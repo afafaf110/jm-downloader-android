@@ -1,0 +1,39 @@
+name: Search checks
+
+on:
+  pull_request:
+    paths:
+      - 'src/com/dsh/jmdown/standalone/*Search*.java'
+      - 'src/com/dsh/jmdown/standalone/JmClient.java'
+      - 'tests/SearchSpecTest.java'
+      - 'tests/ComponentSmoke.java'
+      - '.github/workflows/search-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run offline search tests
+        run: |
+          src=src/com/dsh/jmdown/standalone
+          javac -encoding UTF-8 --release 11 -d build/search-tests \
+            "$src/JmSearchSpec.java" "$src/SearchPaging.java" tests/SearchSpecTest.java
+          java -cp build/search-tests com.dsh.jmdown.standalone.SearchSpecTest
+      - name: Compile application and offline component tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          export BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          if [ ! -f "$ANDROID_JAR" ] || [ ! -x "$BUILD_TOOLS/d8" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          export AAPT2="$BUILD_TOOLS/aapt2" ZIPALIGN="$BUILD_TOOLS/zipalign"
+          sh build.sh
+          sh test-ui/build.sh

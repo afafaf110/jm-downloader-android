@@ -22,6 +22,8 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.ListAdapter;
+import android.widget.ListView;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -30,6 +32,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.json.JSONObject;
 import java.util.zip.ZipFile;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -265,6 +269,50 @@ public final class ComponentSmoke extends Instrumentation {
         check(panel.getVisibility() == View.GONE, "workbench collapsed");
     }
 
+    static void searchData() throws Exception {
+        JmSearchSpec.Query query = new JmSearchSpec.Query("Sketch", JmSearchSpec.Scope.AUTHOR,
+                Collections.singletonList("A"), Collections.singletonList("B"),
+                JmSearchSpec.Sort.VIEWS, JmSearchSpec.TimeRange.WEEK);
+        List<SearchHistoryStore.Entry> entries = SearchHistoryStore.prepend(Collections.emptyList(), query, 1);
+        entries = SearchHistoryStore.parseEntries(SearchHistoryStore.serializeEntries(entries));
+        check(entries.size() == 1 && entries.get(0).query.requestKey().equals(query.requestKey()),
+                "history restores scope, tags, sort and time");
+        entries = SearchHistoryStore.parseEntries("[{\"keyword\":\"old\"}]");
+        check(entries.size() == 1 && entries.get(0).query.sort == JmSearchSpec.Sort.LATEST
+                && entries.get(0).query.timeRange == JmSearchSpec.TimeRange.ALL, "legacy history");
+        JSONObject payload = new JSONObject("{\"total\":\"25\",\"content\":["
+                + "{\"id\":\"001\",\"name\":\"First\",\"author\":[\"A\",\"B\"]},"
+                + "{\"id\":1,\"name\":\"Duplicate\"},null,{\"id\":2,\"title\":\"Second\"}]}");
+        JmClient.SearchPage page = JmClient.parseSearchPage(payload, 1, false);
+        check(page.rawCount == 4 && page.total == 25 && page.hits.size() == 2, "search page deduplication");
+        check(page.hits.get(0).author.equals("A · B") && page.hits.get(1).title.equals("Second"),
+                "search metadata fallback");
+    }
+
+    // Exercise adapter reuse synchronously, without attaching synthetic hits or fetching covers.
+    private void recycledResults() {
+        ListView list = field(search, "scroll");
+        ListAdapter adapter = field(search, "adapter");
+        List<JmClient.SearchHit> hits = field(search, "hits");
+        Set<String> selected = field(search, "selectedIds");
+        hits.add(new JmClient.SearchHit("1", "First", "Author", "Group", "Sub", "2026-01-01"));
+        hits.add(new JmClient.SearchHit("2", "Second", ""));
+        selected.add("1");
+        try {
+            View row = adapter.getView(0, null, list);
+            check(find(row, CheckBox.class).isChecked() && named(row, "Group") != null, "first result");
+            check(adapter.getView(1, row, list) == row, "reuse card");
+            check(!find(row, CheckBox.class).isChecked() && named(row, "Group") == null
+                    && named(row, "立即下载 Second") != null, "reset metadata and actions");
+            adapter.getView(0, row, list);
+            check(find(row, CheckBox.class).isChecked() && selected.equals(Collections.singleton("1")),
+                    "selection follows the ID");
+        } finally {
+            hits.clear();
+            selected.clear();
+        }
+    }
+
     private void keyboard(Bundle report) throws Exception {
         int[] heights = new int[2];
         SystemClock.sleep(500);
@@ -486,6 +534,8 @@ public final class ComponentSmoke extends Instrumentation {
             });
             waitForIdleSync();
             onUi(this::searchFilters);
+            searchData();
+            onUi(this::recycledResults);
             if (testIme) keyboard(report);
             search.dismiss();
             check(searchClosed.await(4, TimeUnit.SECONDS), "search exit animation");

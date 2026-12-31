@@ -74,7 +74,7 @@ final class JmSearchSpec {
         }
     }
 
-    private static final Pattern NUMBER = Pattern.compile("(?i)(?:jm[\\s\\p{Z}]*)?([0-9]{1,12})");
+    private static final Pattern NUMBER = Pattern.compile("(?i)(?:jm *[:#-]? *)?([0-9]{1,12})");
     private static final Pattern LINK = Pattern.compile(
             "(?i)(?:https?://[^/?#\\s\\p{Z}]+)?/(?:album|photo)/([0-9]{1,12})"
             + "(?:/[^/?#\\s\\p{Z}]+)?/?(?:[?#][^\\s\\p{Z}]*)?");
@@ -92,7 +92,7 @@ final class JmSearchSpec {
 
         Query(String keyword, Scope scope, List<String> includeTags,
               List<String> excludeTags, Sort sort, TimeRange timeRange) {
-            this.keyword = trimKeyword(keyword);
+            this.keyword = keyword == null ? "" : SPACES.matcher(keyword).replaceAll(" ").trim();
             this.scope = scope == null ? Scope.ALL : scope;
             LinkedHashSet<String> included = normalizedTags(includeTags);
             LinkedHashSet<String> excluded = normalizedTags(excludeTags);
@@ -121,16 +121,30 @@ final class JmSearchSpec {
 
         String directAlbumId() {
             if (!includeTags.isEmpty() || !excludeTags.isEmpty()) return "";
-            Matcher match = NUMBER.matcher(keyword);
+            // Only fold full-width ASCII for ID detection. Do not rewrite a title or
+            // treat a circled digit, a year inside a title or a list of IDs as a link.
+            String candidate = foldWidth(keyword);
+            Matcher match = NUMBER.matcher(candidate);
             if (!match.matches()) {
-                match = LINK.matcher(keyword);
-                if (!match.matches() || EXTRA_LINK.matcher(keyword).find(match.end(1))) return "";
+                match = LINK.matcher(candidate);
+                if (!match.matches() || EXTRA_LINK.matcher(candidate).find(match.end(1))) return "";
             }
             long id = Long.parseLong(match.group(1));
             return id > 0 ? Long.toString(id) : "";
         }
 
+        // Unlike history, a first-page response depends on ordering and time.
+        String requestKey() {
+            String id = directAlbumId();
+            if (!id.isEmpty()) return "id:" + id;
+            if (isBrowseMode()) return "browse:" + sort.apiValue;
+            return scope.apiValue + "|" + sort.apiValue + "|" + timeRange.apiValue + "|"
+                    + escape(keyword) + "|" + tagKey(includeTags) + "|" + tagKey(excludeTags);
+        }
+
         String historyKey() {
+            String id = directAlbumId();
+            if (!id.isEmpty()) return "id:" + id;
             return scope.apiValue + "|" + escape(keyword.toLowerCase(Locale.ROOT)) + "|"
                     + tagKey(includeTags) + "|" + tagKey(excludeTags);
         }
@@ -193,17 +207,13 @@ final class JmSearchSpec {
         }
     }
 
-    private static String trimKeyword(String raw) {
-        if (raw == null) return "";
-        int start = 0;
-        int end = raw.length();
-        while (start < end && isSpace(raw.charAt(start))) start++;
-        while (end > start && isSpace(raw.charAt(end - 1))) end--;
-        return raw.substring(start, end);
-    }
-
-    private static boolean isSpace(char c) {
-        return c <= ' ' || Character.isSpaceChar(c);
+    private static String foldWidth(String raw) {
+        StringBuilder folded = new StringBuilder(raw.length());
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            folded.append(c >= '！' && c <= '～' ? (char) (c - 0xfee0) : c);
+        }
+        return folded.toString();
     }
 
     private static String cleanTagInput(String raw) {

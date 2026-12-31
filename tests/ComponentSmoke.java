@@ -347,7 +347,10 @@ public final class ComponentSmoke extends Instrumentation {
         awaitPosition(list, 1);
         onUi(() -> {
             check(list.getChildCount() < 48, "offscreen cards not attached");
-            check(named(list, "选择下载 Item 1").performClick(), "select first item");
+            CheckBox item = (CheckBox) named(list, "选择下载 Item 1");
+            item.performClick();
+            Set<String> selected = field(search, "selectedIds");
+            check(item.isChecked() && selected.equals(Collections.singleton("1")), "select first item");
             list.setSelection(30);
         });
         awaitPosition(list, 30);
@@ -356,6 +359,7 @@ public final class ComponentSmoke extends Instrumentation {
             check(item != null && !item.isChecked() && named(list, "选择下载 Item 1") == null,
                     "scroll rebind and selection isolation");
             item.performClick();
+            check(item.isChecked(), "select another item");
             list.setSelection(1);
         });
         awaitPosition(list, 1);

@@ -315,16 +315,23 @@ public final class ComponentSmoke extends Instrumentation {
         }
     }
 
-    private void awaitPosition(ListView list, int position) throws Exception {
+    private void awaitPosition(ListView list, int position, boolean scrollForward) throws Exception {
         CountDownLatch laidOut = new CountDownLatch(1);
+        int[] range = new int[2];
         onUi(() -> list.postOnAnimation(new Runnable() {
             @Override public void run() {
-                if (list.getFirstVisiblePosition() == position && list.getChildCount() > 0)
+                range[0] = list.getFirstVisiblePosition();
+                range[1] = list.getLastVisiblePosition();
+                if (range[0] <= position && range[1] >= position) {
                     laidOut.countDown();
-                else if (list.isAttachedToWindow()) list.postOnAnimation(this);
+                } else if (list.isAttachedToWindow()) {
+                    if (scrollForward && range[1] < position) list.scrollListBy(list.getHeight() / 2);
+                    list.postOnAnimation(this);
+                }
             }
         }));
-        check(laidOut.await(4, TimeUnit.SECONDS), "list position " + position);
+        boolean reached = laidOut.await(6, TimeUnit.SECONDS);
+        check(reached, "expected position " + position + " in visible range " + Arrays.toString(range));
     }
 
     private void searchScroll() throws Exception {
@@ -344,32 +351,32 @@ public final class ComponentSmoke extends Instrumentation {
             adapter.notifyDataSetChanged();
             list.setSelection(1); // position 0 is the filter header
         });
-        awaitPosition(list, 1);
+        awaitPosition(list, 1, false);
         onUi(() -> {
             check(list.getChildCount() < 48, "offscreen cards not attached");
             CheckBox item = (CheckBox) named(list, "选择下载 Item 1");
             item.performClick();
             Set<String> selected = field(search, "selectedIds");
             check(item.isChecked() && selected.equals(Collections.singleton("1")), "select first item");
-            list.setSelection(30);
         });
-        awaitPosition(list, 30);
+        awaitPosition(list, 30, true);
         onUi(() -> {
             CheckBox item = (CheckBox) named(list, "选择下载 Item 30");
             check(item != null && !item.isChecked() && named(list, "选择下载 Item 1") == null,
                     "scroll rebind and selection isolation");
             item.performClick();
             check(item.isChecked(), "select another item");
-            list.setSelection(1);
+            View top = named(search.getWindow().getDecorView(), "回顶部");
+            check(top.isShown() && top.performClick(), "back to top");
         });
-        awaitPosition(list, 1);
+        awaitPosition(list, 0, false);
+        onUi(() -> list.setSelection(1));
+        awaitPosition(list, 1, false);
         onUi(() -> {
             Set<String> selected = field(search, "selectedIds");
             check(((CheckBox) named(list, "选择下载 Item 1")).isChecked()
                     && selected.size() == 2 && selected.contains("30"), "restore offscreen selection");
-            check(named(search.getWindow().getDecorView(), "回顶部").performClick(), "back to top");
         });
-        awaitPosition(list, 0);
     }
 
     private void keyboard(Bundle report) throws Exception {

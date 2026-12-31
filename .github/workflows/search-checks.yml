@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Run offline search tests
@@ -37,3 +37,34 @@ jobs:
           export AAPT2="$BUILD_TOOLS/aapt2" ZIPALIGN="$BUILD_TOOLS/zipalign"
           sh build.sh
           sh test-ui/build.sh
+      - name: Run offline search UI checks on Android 14
+        timeout-minutes: 8
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          image="system-images;android-34;default;x86_64"
+          sdkmanager "emulator" "$image" >/dev/null
+          echo no | avdmanager create avd -n search -k "$image" >/dev/null
+          if [ -e /dev/kvm ] && [ ! -w /dev/kvm ]; then
+            sudo setfacl -m "u:$USER:rw" /dev/kvm
+          fi
+          emulator -avd search -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >build/emulator.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..90}; do
+            kill -0 "$pid" || { tail -60 build/emulator.log; exit 1; }
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          adb shell input keyevent 82
+          adb install -t build/test-ui.apk
+          pkg=com.dsh.jmdown.standalone
+          adb shell am instrument -w -e searchOnly true "$pkg.components/$pkg.ComponentSmoke" >build/smoke.log &
+          test_pid=$!
+          sleep 2
+          adb shell am start -n "$pkg.components/$pkg.MainActivity"
+          wait "$test_pid"
+          cat build/smoke.log
+          grep -q 'result=PASS search' build/smoke.log || {
+            adb logcat -d -s JMComponentQA:E AndroidRuntime:E
+            exit 1
+          }

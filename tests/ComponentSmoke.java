@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.BaseAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -53,7 +54,7 @@ public final class ComponentSmoke extends Instrumentation {
     private ImageView preview;
     private Bitmap thumb, large;
     private SearchDialog search;
-    private boolean testIme;
+    private boolean testIme, searchOnly;
     private final CountDownLatch detailClosed = new CountDownLatch(1);
     private final CountDownLatch searchClosed = new CountDownLatch(1);
     private final CountDownLatch destroyed = new CountDownLatch(1);
@@ -66,6 +67,7 @@ public final class ComponentSmoke extends Instrumentation {
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         testIme = args != null && "true".equals(args.getString("ime"));
+        searchOnly = args != null && "true".equals(args.getString("searchOnly"));
         start();
     }
 
@@ -313,6 +315,48 @@ public final class ComponentSmoke extends Instrumentation {
         }
     }
 
+    private void searchScroll() throws Exception {
+        ListView list = field(search, "scroll");
+        onUi(() -> {
+            List<JmClient.SearchHit> hits = field(search, "hits");
+            Set<String> loaded = field(search, "loadedIds");
+            android.util.LruCache<String, Bitmap> covers = field(search, "covers");
+            Bitmap placeholder = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+            for (int i = 1; i <= 48; i++) {
+                String id = Integer.toString(i);
+                hits.add(new JmClient.SearchHit(id, "Item " + id, "Author " + id));
+                loaded.add(id);
+                covers.put(id, placeholder);
+            }
+            BaseAdapter adapter = field(search, "adapter");
+            adapter.notifyDataSetChanged();
+            list.setSelection(1); // position 0 is the filter header
+        });
+        waitForIdleSync();
+        onUi(() -> {
+            check(list.getChildCount() < 48, "offscreen cards not attached");
+            check(named(list, "选择下载 Item 1").performClick(), "select first item");
+            list.setSelection(30);
+        });
+        waitForIdleSync();
+        onUi(() -> {
+            CheckBox item = (CheckBox) named(list, "选择下载 Item 30");
+            check(item != null && !item.isChecked() && named(list, "选择下载 Item 1") == null,
+                    "scroll rebind and selection isolation");
+            item.performClick();
+            list.setSelection(1);
+        });
+        waitForIdleSync();
+        onUi(() -> {
+            Set<String> selected = field(search, "selectedIds");
+            check(((CheckBox) named(list, "选择下载 Item 1")).isChecked()
+                    && selected.size() == 2 && selected.contains("30"), "restore offscreen selection");
+            check(named(search.getWindow().getDecorView(), "回顶部").performClick(), "back to top");
+        });
+        waitForIdleSync();
+        onUi(() -> check(list.getFirstVisiblePosition() == 0, "filter header visible"));
+    }
+
     private void keyboard(Bundle report) throws Exception {
         int[] heights = new int[2];
         SystemClock.sleep(500);
@@ -492,6 +536,19 @@ public final class ComponentSmoke extends Instrumentation {
             activity = waitForMonitorWithTimeout(monitor, 15000);
             check(activity != null, "launch");
             waitForIdleSync();
+            if (searchOnly) {
+                onUi(() -> {
+                    search = new SearchDialog(activity, id -> false);
+                    search.show();
+                });
+                waitForIdleSync();
+                onUi(this::searchFilters);
+                searchData();
+                onUi(this::recycledResults);
+                searchScroll();
+                report.putString("result", "PASS search filters, history, result parsing, recycling and scrolling");
+                return;
+            }
             onUi(this::controls);
             threadControls();
             offlineService();

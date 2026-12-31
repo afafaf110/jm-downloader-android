@@ -315,6 +315,18 @@ public final class ComponentSmoke extends Instrumentation {
         }
     }
 
+    private void awaitPosition(ListView list, int position) throws Exception {
+        CountDownLatch laidOut = new CountDownLatch(1);
+        onUi(() -> list.postOnAnimation(new Runnable() {
+            @Override public void run() {
+                if (list.getFirstVisiblePosition() == position && list.getChildCount() > 0)
+                    laidOut.countDown();
+                else if (list.isAttachedToWindow()) list.postOnAnimation(this);
+            }
+        }));
+        check(laidOut.await(4, TimeUnit.SECONDS), "list position " + position);
+    }
+
     private void searchScroll() throws Exception {
         ListView list = field(search, "scroll");
         onUi(() -> {
@@ -332,13 +344,13 @@ public final class ComponentSmoke extends Instrumentation {
             adapter.notifyDataSetChanged();
             list.setSelection(1); // position 0 is the filter header
         });
-        waitForIdleSync();
+        awaitPosition(list, 1);
         onUi(() -> {
             check(list.getChildCount() < 48, "offscreen cards not attached");
             check(named(list, "选择下载 Item 1").performClick(), "select first item");
             list.setSelection(30);
         });
-        waitForIdleSync();
+        awaitPosition(list, 30);
         onUi(() -> {
             CheckBox item = (CheckBox) named(list, "选择下载 Item 30");
             check(item != null && !item.isChecked() && named(list, "选择下载 Item 1") == null,
@@ -346,15 +358,14 @@ public final class ComponentSmoke extends Instrumentation {
             item.performClick();
             list.setSelection(1);
         });
-        waitForIdleSync();
+        awaitPosition(list, 1);
         onUi(() -> {
             Set<String> selected = field(search, "selectedIds");
             check(((CheckBox) named(list, "选择下载 Item 1")).isChecked()
                     && selected.size() == 2 && selected.contains("30"), "restore offscreen selection");
             check(named(search.getWindow().getDecorView(), "回顶部").performClick(), "back to top");
         });
-        waitForIdleSync();
-        onUi(() -> check(list.getFirstVisiblePosition() == 0, "filter header visible"));
+        awaitPosition(list, 0);
     }
 
     private void keyboard(Bundle report) throws Exception {

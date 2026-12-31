@@ -187,7 +187,8 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         scroll.setPadding(0, 0, 0, dp(18));
         column.addView(scroll, new LayoutParams(MATCH, 0, 1));
         body = column();
-        scroll.addHeaderView(body, null, false);
+        // setSelection(0) skips disabled headers in keyboard navigation mode.
+        scroll.addHeaderView(body, null, true);
         buildFilters();
         buildWorkbench();
         results = column();

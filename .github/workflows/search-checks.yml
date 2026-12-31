@@ -41,9 +41,12 @@ jobs:
         timeout-minutes: 8
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/search-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
           image="system-images;android-34;default;x86_64"
           sdkmanager "emulator" "$image" >/dev/null
-          echo no | avdmanager create avd -n search -k "$image" >/dev/null
+          avdmanager create avd -n search -k "$image" -d pixel_5 -p "$ANDROID_AVD_HOME/search.avd"
+          emulator -list-avds | grep -Fx search
           if [ -e /dev/kvm ] && [ ! -w /dev/kvm ]; then
             sudo setfacl -m "u:$USER:rw" /dev/kvm
           fi

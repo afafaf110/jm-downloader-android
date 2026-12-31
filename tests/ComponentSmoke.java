@@ -19,9 +19,12 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.BaseAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.ImageView;
+import android.widget.ListAdapter;
+import android.widget.ListView;
 import android.widget.TextView;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -30,6 +33,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import org.json.JSONObject;
 import java.util.zip.ZipFile;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -49,7 +54,7 @@ public final class ComponentSmoke extends Instrumentation {
     private ImageView preview;
     private Bitmap thumb, large;
     private SearchDialog search;
-    private boolean testIme;
+    private boolean testIme, searchOnly;
     private final CountDownLatch detailClosed = new CountDownLatch(1);
     private final CountDownLatch searchClosed = new CountDownLatch(1);
     private final CountDownLatch destroyed = new CountDownLatch(1);
@@ -62,6 +67,7 @@ public final class ComponentSmoke extends Instrumentation {
     @Override public void onCreate(Bundle args) {
         super.onCreate(args);
         testIme = args != null && "true".equals(args.getString("ime"));
+        searchOnly = args != null && "true".equals(args.getString("searchOnly"));
         start();
     }
 
@@ -265,6 +271,114 @@ public final class ComponentSmoke extends Instrumentation {
         check(panel.getVisibility() == View.GONE, "workbench collapsed");
     }
 
+    static void searchData() throws Exception {
+        JmSearchSpec.Query query = new JmSearchSpec.Query("Sketch", JmSearchSpec.Scope.AUTHOR,
+                Collections.singletonList("A"), Collections.singletonList("B"),
+                JmSearchSpec.Sort.VIEWS, JmSearchSpec.TimeRange.WEEK);
+        List<SearchHistoryStore.Entry> entries = SearchHistoryStore.prepend(Collections.emptyList(), query, 1);
+        entries = SearchHistoryStore.parseEntries(SearchHistoryStore.serializeEntries(entries));
+        check(entries.size() == 1 && entries.get(0).query.requestKey().equals(query.requestKey()),
+                "history restores scope, tags, sort and time");
+        entries = SearchHistoryStore.parseEntries("[{\"keyword\":\"old\"}]");
+        check(entries.size() == 1 && entries.get(0).query.sort == JmSearchSpec.Sort.LATEST
+                && entries.get(0).query.timeRange == JmSearchSpec.TimeRange.ALL, "legacy history");
+        JSONObject payload = new JSONObject("{\"total\":\"25\",\"content\":["
+                + "{\"id\":\"001\",\"name\":\"First\",\"author\":[\"A\",\"B\"]},"
+                + "{\"id\":1,\"name\":\"Duplicate\"},null,{\"id\":2,\"title\":\"Second\"}]}");
+        JmClient.SearchPage page = JmClient.parseSearchPage(payload, 1, false);
+        check(page.rawCount == 4 && page.total == 25 && page.hits.size() == 2, "search page deduplication");
+        check(page.hits.get(0).author.equals("A · B") && page.hits.get(1).title.equals("Second"),
+                "search metadata fallback");
+    }
+
+    // Exercise adapter reuse synchronously, without attaching synthetic hits or fetching covers.
+    private void recycledResults() {
+        ListView list = field(search, "scroll");
+        ListAdapter adapter = field(search, "adapter");
+        List<JmClient.SearchHit> hits = field(search, "hits");
+        Set<String> selected = field(search, "selectedIds");
+        hits.add(new JmClient.SearchHit("1", "First", "Author", "Group", "Sub", "2026-01-01"));
+        hits.add(new JmClient.SearchHit("2", "Second", ""));
+        selected.add("1");
+        try {
+            View row = adapter.getView(0, null, list);
+            check(find(row, CheckBox.class).isChecked() && named(row, "Group") != null, "first result");
+            check(adapter.getView(1, row, list) == row, "reuse card");
+            check(!find(row, CheckBox.class).isChecked() && named(row, "Group") == null
+                    && named(row, "立即下载 Second") != null, "reset metadata and actions");
+            adapter.getView(0, row, list);
+            check(find(row, CheckBox.class).isChecked() && selected.equals(Collections.singleton("1")),
+                    "selection follows the ID");
+        } finally {
+            hits.clear();
+            selected.clear();
+        }
+    }
+
+    private void awaitPosition(ListView list, int position, boolean scrollForward) throws Exception {
+        CountDownLatch laidOut = new CountDownLatch(1);
+        int[] range = new int[2];
+        onUi(() -> list.postOnAnimation(new Runnable() {
+            @Override public void run() {
+                range[0] = list.getFirstVisiblePosition();
+                range[1] = list.getLastVisiblePosition();
+                if (range[0] <= position && range[1] >= position) {
+                    laidOut.countDown();
+                } else if (list.isAttachedToWindow()) {
+                    if (scrollForward && range[1] < position) list.scrollListBy(list.getHeight() / 2);
+                    list.postOnAnimation(this);
+                }
+            }
+        }));
+        boolean reached = laidOut.await(6, TimeUnit.SECONDS);
+        check(reached, "expected position " + position + " in visible range " + Arrays.toString(range));
+    }
+
+    private void searchScroll() throws Exception {
+        ListView list = field(search, "scroll");
+        onUi(() -> {
+            List<JmClient.SearchHit> hits = field(search, "hits");
+            Set<String> loaded = field(search, "loadedIds");
+            android.util.LruCache<String, Bitmap> covers = field(search, "covers");
+            Bitmap placeholder = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
+            for (int i = 1; i <= 48; i++) {
+                String id = Integer.toString(i);
+                hits.add(new JmClient.SearchHit(id, "Item " + id, "Author " + id));
+                loaded.add(id);
+                covers.put(id, placeholder);
+            }
+            BaseAdapter adapter = field(search, "adapter");
+            adapter.notifyDataSetChanged();
+            list.setSelection(1); // position 0 is the filter header
+        });
+        awaitPosition(list, 1, false);
+        onUi(() -> {
+            check(list.getChildCount() < 48, "offscreen cards not attached");
+            CheckBox item = (CheckBox) named(list, "选择下载 Item 1");
+            item.performClick();
+            Set<String> selected = field(search, "selectedIds");
+            check(item.isChecked() && selected.equals(Collections.singleton("1")), "select first item");
+        });
+        awaitPosition(list, 30, true);
+        onUi(() -> {
+            CheckBox item = (CheckBox) named(list, "选择下载 Item 30");
+            check(item != null && !item.isChecked() && named(list, "选择下载 Item 1") == null,
+                    "scroll rebind and selection isolation");
+            item.performClick();
+            check(item.isChecked(), "select another item");
+            View top = named(search.getWindow().getDecorView(), "回顶部");
+            check(top.isShown() && top.performClick(), "back to top");
+        });
+        awaitPosition(list, 0, false);
+        onUi(() -> list.setSelection(1));
+        awaitPosition(list, 1, false);
+        onUi(() -> {
+            Set<String> selected = field(search, "selectedIds");
+            check(((CheckBox) named(list, "选择下载 Item 1")).isChecked()
+                    && selected.size() == 2 && selected.contains("30"), "restore offscreen selection");
+        });
+    }
+
     private void keyboard(Bundle report) throws Exception {
         int[] heights = new int[2];
         SystemClock.sleep(500);
@@ -444,6 +558,19 @@ public final class ComponentSmoke extends Instrumentation {
             activity = waitForMonitorWithTimeout(monitor, 15000);
             check(activity != null, "launch");
             waitForIdleSync();
+            if (searchOnly) {
+                onUi(() -> {
+                    search = new SearchDialog(activity, id -> false);
+                    search.show();
+                });
+                waitForIdleSync();
+                onUi(this::searchFilters);
+                searchData();
+                onUi(this::recycledResults);
+                searchScroll();
+                report.putString("result", "PASS search filters, history, result parsing, recycling and scrolling");
+                return;
+            }
             onUi(this::controls);
             threadControls();
             offlineService();
@@ -486,6 +613,8 @@ public final class ComponentSmoke extends Instrumentation {
             });
             waitForIdleSync();
             onUi(this::searchFilters);
+            searchData();
+            onUi(this::recycledResults);
             if (testIme) keyboard(report);
             search.dismiss();
             check(searchClosed.await(4, TimeUnit.SECONDS), "search exit animation");

@@ -22,24 +22,16 @@ final class SearchHistoryStore {
     static final class Entry {
         final String key;
         final String label;
-        final String keyword;
-        final JmSearchSpec.Scope scope;
-        final List<String> includeTags;
-        final List<String> excludeTags;
+        final JmSearchSpec.Query query;
         final long savedAt;
 
         Entry(JmSearchSpec.Query query, long savedAt) {
             key = query.historyKey();
-            label = query.displaySummary();
-            keyword = query.keyword;
-            scope = query.scope;
-            includeTags = query.includeTags;
-            excludeTags = query.excludeTags;
+            String direct = query.directAlbumId();
+            String prefix = query.scope == JmSearchSpec.Scope.ALL ? "" : query.scope.label + " · ";
+            label = direct.isEmpty() ? prefix + query.displaySummary() : "JM " + direct;
+            this.query = query;
             this.savedAt = savedAt;
-        }
-
-        JmSearchSpec.Query toQuery(JmSearchSpec.Sort sort, JmSearchSpec.TimeRange timeRange) {
-            return new JmSearchSpec.Query(keyword, scope, includeTags, excludeTags, sort, timeRange);
         }
     }
 
@@ -92,10 +84,12 @@ final class SearchHistoryStore {
         try {
             for (Entry entry : entries) {
                 JSONObject row = new JSONObject();
-                row.put("keyword", entry.keyword);
-                row.put("scope", entry.scope.apiValue);
-                row.put("includeTags", new JSONArray(entry.includeTags));
-                row.put("excludeTags", new JSONArray(entry.excludeTags));
+                row.put("keyword", entry.query.keyword);
+                row.put("scope", entry.query.scope.apiValue);
+                row.put("includeTags", new JSONArray(entry.query.includeTags));
+                row.put("excludeTags", new JSONArray(entry.query.excludeTags));
+                row.put("sort", entry.query.sort.apiValue);
+                row.put("time", entry.query.timeRange.apiValue);
                 row.put("savedAt", entry.savedAt);
                 array.put(row);
                 if (array.length() == MAX_ENTRIES) break;
@@ -122,7 +116,8 @@ final class SearchHistoryStore {
                         keyword instanceof String ? (String) keyword : "",
                         JmSearchSpec.Scope.fromApiValue(row.optInt("scope", 0)),
                         tags(row.optJSONArray("includeTags")), tags(row.optJSONArray("excludeTags")),
-                        null, null);
+                        JmSearchSpec.Sort.fromApiValue(row.optString("sort")),
+                        JmSearchSpec.TimeRange.fromApiValue(row.optString("time")));
                 if (query.isBrowseMode()) continue;
                 Entry entry = new Entry(query, row.optLong("savedAt", 0));
                 if (seen.add(entry.key)) entries.add(entry);

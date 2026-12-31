@@ -1,0 +1,73 @@
+name: Search checks
+
+on:
+  pull_request:
+    paths:
+      - 'src/com/dsh/jmdown/standalone/*Search*.java'
+      - 'src/com/dsh/jmdown/standalone/JmClient.java'
+      - 'tests/SearchSpecTest.java'
+      - 'tests/ComponentSmoke.java'
+      - '.github/workflows/search-checks.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Run offline search tests
+        run: |
+          src=src/com/dsh/jmdown/standalone
+          javac -encoding UTF-8 --release 11 -d build/search-tests \
+            "$src/JmSearchSpec.java" "$src/SearchPaging.java" tests/SearchSpecTest.java
+          java -cp build/search-tests com.dsh.jmdown.standalone.SearchSpecTest
+      - name: Compile application and offline component tests
+        run: |
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export ANDROID_JAR="$ANDROID_HOME/platforms/android-34/android.jar"
+          export BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          if [ ! -f "$ANDROID_JAR" ] || [ ! -x "$BUILD_TOOLS/d8" ]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          fi
+          export AAPT2="$BUILD_TOOLS/aapt2" ZIPALIGN="$BUILD_TOOLS/zipalign"
+          sh build.sh
+          sh test-ui/build.sh
+      - name: Run offline search UI checks on Android 14
+        timeout-minutes: 8
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/search-avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          image="system-images;android-34;default;x86_64"
+          sdkmanager "emulator" "$image" >/dev/null
+          avdmanager create avd -n search -k "$image" -d pixel_5 -p "$ANDROID_AVD_HOME/search.avd"
+          emulator -list-avds | grep -Fx search
+          if [ -e /dev/kvm ] && [ ! -w /dev/kvm ]; then
+            sudo setfacl -m "u:$USER:rw" /dev/kvm
+          fi
+          emulator -avd search -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect >build/emulator.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for attempt in {1..90}; do
+            kill -0 "$pid" || { tail -60 build/emulator.log; exit 1; }
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]; then break; fi
+            sleep 3
+          done
+          adb shell input keyevent 82
+          adb install -t build/test-ui.apk
+          pkg=com.dsh.jmdown.standalone
+          adb shell am instrument -w -e searchOnly true "$pkg.components/$pkg.ComponentSmoke" >build/smoke.log &
+          test_pid=$!
+          sleep 2
+          adb shell am start -n "$pkg.components/$pkg.MainActivity"
+          wait "$test_pid"
+          cat build/smoke.log
+          grep -q 'result=PASS search' build/smoke.log || {
+            adb logcat -d -s JMComponentQA:E AndroidRuntime:E
+            exit 1
+          }

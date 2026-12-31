@@ -28,6 +28,7 @@ import android.text.SpannableString;
 import android.text.Spanned;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.style.ForegroundColorSpan;
 import android.text.style.StrikethroughSpan;
 import android.util.LruCache;
 import android.view.Gravity;
@@ -42,6 +43,8 @@ import android.view.animation.DecelerateInterpolator;
 import android.view.animation.OvershootInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -50,7 +53,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.LinearLayout.LayoutParams;
-import android.widget.ScrollView;
+import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.lang.ref.WeakReference;
@@ -67,6 +70,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 
 final class SearchDialog extends UiKit.AnimatedBottomSheet {
     interface OnAction {
@@ -89,23 +93,31 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
     private final Activity activity;
     private final OnAction onAction;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private final ExecutorService searchIo = Executors.newSingleThreadExecutor();
+    // An interrupted socket may still be waiting for a read timeout.
+    private final ExecutorService searchIo = Executors.newFixedThreadPool(2);
     private final ExecutorService tagIo = Executors.newSingleThreadExecutor();
     private final ExecutorService coverIo = Executors.newFixedThreadPool(2);
     private final ExecutorService detailIo = Executors.newSingleThreadExecutor();
     private final LruCache<String, Bitmap> covers = new LruCache<>(64);
     private final LruCache<String, AlbumInfo> albums = new LruCache<>(64);
-    private final Map<String, ResultRow> rows = new LinkedHashMap<>();
+    private final List<JmClient.SearchHit> hits = new ArrayList<>();
+    private final LinkedHashSet<String> loadedIds = new LinkedHashSet<>();
     private final LinkedHashSet<String> selectedIds = new LinkedHashSet<>();
+    private final ResultAdapter adapter = new ResultAdapter();
+    private final LruCache<String, SearchResponse> firstPages = new LruCache<>(6);
+    private static final long CACHE_MS = 90_000L;
+    private static final long FILTER_DELAY_MS = 220L;
     private final NumberFormat numbers = NumberFormat.getIntegerInstance(Locale.CHINA);
     private final JmClient client;
     private Future<?> searchTask, detailTask;
     private Dialog activeDetailsDialog;
     private volatile boolean closed;
     private volatile int searchGeneration;
-    private boolean loadingMore, hasMore, expanded, summaryVisible, dockVisible, bulkChange;
-    private long loadedRawCount, total;
-    private int page, groupIndex;
+    private boolean loading, expanded, summaryVisible, dockVisible;
+    private SearchPaging paging = new SearchPaging();
+    private int groupIndex;
+    private String detailId;
+    private final Runnable startFirstPage = () -> requestPage(1);
 
     // Edits are a draft. A page request always uses the immutable submitted query.
     private JmSearchSpec.Query submitted;
@@ -118,13 +130,16 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
     private final TextView[] sortPills = new TextView[JmSearchSpec.Sort.values().length];
     private final TextView[] timePills = new TextView[JmSearchSpec.TimeRange.values().length];
     private FrameLayout root;
-    private ScrollView scroll;
+    private ListView scroll;
     private LinearLayout body, results, footer, tagWorkbench, tagContents, customRow, summary, dock;
     private HorizontalScrollView summaryScroll;
     private UiKit.SlidingPillGroup scopes, groupTabs;
     private UiKit.FlowLayout tagFlow;
     private EditText input, custom;
-    private TextView status, badge, dockCount, download;
+    private TextView status, badge, dockCount, download, toTop;
+    private HorizontalScrollView recentScroll;
+    private LinearLayout recentMatches;
+    private List<SearchHistoryStore.Entry> history = Collections.emptyList();
     private ImageView clearInput, arrow;
     private LinearLayout filter;
     private ValueAnimator dockMotion;
@@ -163,23 +178,36 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         column.setFocusableInTouchMode(true);
         root.addView(column, new FrameLayout.LayoutParams(MATCH, MATCH));
         buildHeader(column);
-        scroll = new ScrollView(activity);
+        scroll = new ListView(activity);
+        scroll.setDivider(null);
+        scroll.setSelector(android.R.color.transparent);
+        scroll.setItemsCanFocus(true);
         scroll.setVerticalScrollBarEnabled(false);
         scroll.setClipToPadding(false);
         scroll.setPadding(0, 0, 0, dp(18));
         column.addView(scroll, new LayoutParams(MATCH, 0, 1));
         body = column();
-        scroll.addView(body, new FrameLayout.LayoutParams(MATCH, WRAP));
+        // setSelection(0) skips disabled headers in keyboard navigation mode.
+        scroll.addHeaderView(body, null, true);
         buildFilters();
         buildWorkbench();
         results = column();
         body.addView(results, line(WRAP, 4));
         footer = column();
-        body.addView(footer, line(WRAP, 0));
+        scroll.addFooterView(footer, null, false);
         buildDock();
         exploration();
-        scroll.setOnScrollChangeListener((v, x, y, oldX, oldY) -> scheduleCovers());
-        results.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> scheduleCovers());
+        scroll.setRecyclerListener(view -> {
+            if (view.getTag() instanceof ResultRow) ((ResultRow) view.getTag()).releaseCover();
+        });
+        scroll.setAdapter(adapter);
+        scroll.setOnScrollListener(new AbsListView.OnScrollListener() {
+            @Override public void onScrollStateChanged(AbsListView view, int state) {}
+            @Override public void onScroll(AbsListView view, int first, int count, int total) {
+                toTop.setVisibility(first > 0 ? View.VISIBLE : View.GONE);
+                scheduleCovers();
+            }
+        });
         scroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             scheduleCovers();
             if (custom.hasFocus() && b - t != ob - ot) revealEditor();
@@ -194,6 +222,9 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         titles.addView(status, line(WRAP, 2));
         header.addView(titles, weight(WRAP, 1, 0));
+        toTop = link("回顶部", 0, () -> scroll.setSelection(0));
+        toTop.setVisibility(View.GONE);
+        header.addView(toTop);
         Button close = UiKit.dialogCloseButton(activity, v -> dismiss());
         close.setContentDescription("关闭搜索");
         header.addView(close, new LayoutParams(dp(44), dp(44)));
@@ -207,8 +238,10 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         input = editor("关键词、标签或 JM 号…", EditorInfo.IME_ACTION_SEARCH, this::search);
         input.setBackground(null);
         input.setPadding(dp(7), 0, 0, 0);
-        input.setOnFocusChangeListener((v, focused) -> bar.getBackground().setState(
-                focused ? new int[]{android.R.attr.state_focused} : new int[0]));
+        input.setOnFocusChangeListener((v, focused) -> {
+            bar.getBackground().setState(focused ? new int[]{android.R.attr.state_focused} : new int[0]);
+            updateMatches();
+        });
         bar.addView(input, weight(dp(46), 1, 0));
         clearInput = iconButton(UiKit.IC_CLEAR, "清空搜索词", () -> {
             input.setText("");
@@ -220,7 +253,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         bar.addView(clearInput, new LayoutParams(dp(44), dp(44)));
         input.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void afterTextChanged(Editable s) {}
+            @Override public void afterTextChanged(Editable s) { updateMatches(); }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
                 boolean show = s.length() > 0;
                 if (show == clearInput.isEnabled() && clearInput.getVisibility() == View.VISIBLE) return;
@@ -242,6 +275,33 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         });
         bar.addView(button("搜索", true, this::search), new LayoutParams(dp(66), dp(44)));
         column.addView(bar, line(dp(48), 8));
+        recentScroll = new HorizontalScrollView(activity);
+        recentScroll.setHorizontalScrollBarEnabled(false);
+        recentScroll.setVisibility(View.GONE);
+        recentMatches = row();
+        recentScroll.addView(recentMatches, new FrameLayout.LayoutParams(WRAP, MATCH));
+        column.addView(recentScroll, line(dp(44), 4));
+    }
+
+    // Local history only. Typing never submits text to a remote service.
+    private void updateMatches() {
+        if (recentScroll == null) return;
+        recentMatches.removeAllViews();
+        String needle = input.getText().toString().trim().toLowerCase(Locale.ROOT);
+        if (input.hasFocus() && (submitted != null || !needle.isEmpty())) {
+            for (SearchHistoryStore.Entry entry : history) {
+                if (!entry.label.toLowerCase(Locale.ROOT).contains(needle)
+                        && !entry.query.buildSearchQuery().toLowerCase(Locale.ROOT).contains(needle)) continue;
+                TextView match = link(entry.label, UiKit.IC_HISTORY, () -> restore(entry.query));
+                match.setMaxWidth(dp(205));
+                match.setSingleLine();
+                match.setEllipsize(TextUtils.TruncateAt.END);
+                recentMatches.addView(match);
+                if (recentMatches.getChildCount() == 6) break;
+            }
+        }
+        recentScroll.scrollTo(0, 0);
+        recentScroll.setVisibility(recentMatches.getChildCount() == 0 ? View.GONE : View.VISIBLE);
     }
 
     private EditText editor(String hint, int action, Runnable submit) {
@@ -274,7 +334,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         for (JmSearchSpec.Scope value : JmSearchSpec.Scope.values()) labels[value.ordinal()] = value.label;
         scopes = new UiKit.SlidingPillGroup(activity, labels, index -> {
             scope = JmSearchSpec.Scope.values()[index];
-            if (submitted != null) search();
+            if (submitted != null) filterChanged();
         });
         body.addView(scopes, line(dp(40), 12));
 
@@ -284,7 +344,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
                 if (sort == value) return;
                 sort = value;
                 syncOptions();
-                if (submitted != null) search();
+                if (submitted != null) filterChanged();
             });
         }
         body.addView(sorts, line(dp(36), 9));
@@ -298,7 +358,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
                 if (time == value) return;
                 time = value;
                 syncOptions();
-                if (submitted != null) search();
+                if (submitted != null) filterChanged();
             });
         }
         syncOptions();
@@ -499,7 +559,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         included.clear();
         excluded.clear();
         syncTags();
-        if (apply && submitted != null) search();
+        if (apply && submitted != null) filterChanged();
     }
 
     private void syncTags() {
@@ -550,7 +610,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             included.remove(tag);
             excluded.remove(tag);
             syncTags();
-            if (submitted != null) search();
+            if (submitted != null) filterChanged();
         });
         LayoutParams lp = new LayoutParams(WRAP, dp(34));
         lp.rightMargin = dp(7);
@@ -694,8 +754,9 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
 
     private void exploration() {
         results.removeAllViews();
-        List<SearchHistoryStore.Entry> entries = SearchHistoryStore.load(activity);
-        if (!entries.isEmpty()) {
+        history = SearchHistoryStore.load(activity);
+        updateMatches();
+        if (!history.isEmpty()) {
             LinearLayout recent = row();
             TextView title = bold("", 14, UiKit.TEXT_PRIMARY);
             title.setText(UiKit.iconText(activity, UiKit.IC_HISTORY, 17, UiKit.ACCENT, "最近搜索"));
@@ -706,7 +767,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             }));
             results.addView(recent);
             UiKit.FlowLayout flow = new UiKit.FlowLayout(activity, 7, 8);
-            for (SearchHistoryStore.Entry entry : entries) {
+            for (SearchHistoryStore.Entry entry : history) {
                 LinearLayout chip = row();
                 chip.setBackground(UiKit.pillBg(activity, UiKit.TAG_NEUTRAL_BG, UiKit.TAG_NEUTRAL_BORDER));
                 TextView label = text(entry.label, 12.5f, UiKit.TAG_NEUTRAL_TEXT);
@@ -714,7 +775,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
                 label.setEllipsize(TextUtils.TruncateAt.END);
                 label.setPadding(dp(11), 0, 0, 0);
                 label.setGravity(Gravity.CENTER_VERTICAL);
-                click(label, () -> restore(entry.toQuery(sort, time)));
+                click(label, () -> restore(entry.query));
                 chip.addView(label, new LayoutParams(WRAP, MATCH, 1));
                 ImageView remove = icon(UiKit.IC_CLEAR, 15, UiKit.TEXT_SECONDARY);
                 remove.setContentDescription("删除搜索历史 " + entry.label);
@@ -770,41 +831,66 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         excluded.addAll(query.excludeTags);
         syncOptions();
         syncTags();
-        search();
+        submit(false, true);
     }
 
     private void search() {
+        // Explicit searches always allow the user to refresh a cached first page.
+        submit(false, false);
+    }
+
+    private void filterChanged() {
+        submit(true, true);
+    }
+
+    private void submit(boolean debounce, boolean allowCached) {
         if (!active()) return;
         hideKeyboard();
         expand(false);
-        if (time != JmSearchSpec.TimeRange.ALL && draft().isBrowseMode()) {
+        JmSearchSpec.Query next = draft();
+        if (time != JmSearchSpec.TimeRange.ALL && next.isBrowseMode()) {
             time = JmSearchSpec.TimeRange.ALL;
+            next = next.withTimeRange(time);
             syncOptions();
             hint("时间筛选需配合关键词或标签生效");
         }
+        String key = next.requestKey();
+        if (submitted != null && key.equals(submitted.requestKey())
+                && (loading || (allowCached && paging.page > 0))) {
+            scroll.setSelection(0);
+            return;
+        }
         ++searchGeneration;
         cancelRequests();
-        submitted = draft();
-        loadingMore = hasMore = false;
-        loadedRawCount = page = 0;
-        total = -1;
+        submitted = next;
+        loading = true;
+        paging = new SearchPaging();
         selectedIds.clear();
         updateDock();
-        rows.clear();
+        hits.clear();
+        loadedIds.clear();
         clear(results);
         clear(footer);
-        scroll.scrollTo(0, 0);
+        adapter.notifyDataSetChanged();
+        scroll.setSelection(0);
+        SearchResponse cached = firstPages.get(key);
+        if (allowCached && cached != null && SystemClock.elapsedRealtime() - cached.loadedAt < CACHE_MS) {
+            receivePage(1, cached);
+            return;
+        }
+        firstPages.remove(key);
         status.setText(submitted.isBrowseMode() ? "正在浏览全站…" : "正在搜索…");
         skeletons(results, 5);
-        requestPage(1);
+        if (debounce) ui.postDelayed(startFirstPage, FILTER_DELAY_MS);
+        else requestPage(1);
     }
 
     private void more() {
-        if (!active() || loadingMore || !hasMore) return;
-        loadingMore = true;
+        if (!active() || loading || !paging.hasMore) return;
+        loading = true;
         clear(footer);
         skeletons(footer, 2);
-        requestPage(page + 1);
+        requestPage(paging.page + 1);
     }
 
     private void skeletons(LinearLayout parent, int count) {
@@ -812,18 +898,20 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
     }
 
     private void requestPage(int number) {
+        if (!active()) return;
         JmSearchSpec.Query query = submitted;
         JmClient session = client;
-        searchTask = run(searchIo, searchGeneration, () -> session.searchPage(query, number),
-                (dialog, data) -> dialog.receivePage(number, data));
+        searchTask = run(searchIo, searchGeneration, () -> SearchResponse.fetch(session, query, number),
+                (dialog, response) -> dialog.receivePage(number, response));
     }
 
-    private void receivePage(int number, JmClient.SearchPage data) {
-        loadingMore = false;
+    private void receivePage(int number, SearchResponse response) {
+        searchTask = null;
+        loading = false;
         boolean first = number == 1;
         if (first) clear(results);
         clear(footer);
-        if (data == null) {
+        if (response == null) {
             if (first) status.setText("搜索暂时无法完成");
             LinearLayout error = column();
             error.setBackground(UiKit.shape(activity, UiKit.ERROR_BG, UiKit.ERROR_BORDER, 1, 18));
@@ -837,10 +925,13 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             (first ? results : footer).addView(error, line(WRAP, 9));
             return;
         }
-        if (first) SearchHistoryStore.record(activity, submitted);
-        page = number;
-        loadedRawCount += data.rawCount;
-        if (data.total >= 0) total = data.total;
+        JmClient.SearchPage data = response.page;
+        if (first) {
+            if (!data.hits.isEmpty()) firstPages.put(submitted.requestKey(), response);
+            history = SearchHistoryStore.record(activity, submitted);
+            updateMatches();
+        }
+        if (response.album != null) albums.put(response.album.id, response.album);
         if (!data.redirectAid.isEmpty()) {
             TextView direct = bold("", 12, UiKit.ACCENT_END);
             direct.setText(UiKit.iconText(activity, UiKit.IC_CHECK, 15, UiKit.ACCENT,
@@ -851,30 +942,26 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             lp.topMargin = dp(8);
             results.addView(direct, lp);
         }
-        int added = 0;
+        int previous = hits.size();
         for (JmClient.SearchHit hit : data.hits) {
-            if (rows.containsKey(hit.id)) continue;
-            ResultRow result = new ResultRow(hit);
-            rows.put(hit.id, result);
-            results.addView(result.card, line(WRAP, 8));
-            if (added < 8) rise(result.card, added * 30L, 280);
-            added++;
+            if (loadedIds.add(hit.id)) hits.add(hit);
         }
-        // Stop even with a stale/absent total when the server repeats its last page.
-        hasMore = data.hasMore && data.rawCount > 0 && added > 0 && data.redirectAid.isEmpty()
-                && (total <= 0 || loadedRawCount < total);
+        // The client's hasMore estimate assumes a fixed page size. Use actual progress.
+        paging.append(data.total, data.rawCount, hits.size() - previous, !data.redirectAid.isEmpty());
+        long total = paging.total;
         status.setText((total >= 0 ? "共找到 " + numbers.format(total) + " 部 · " : "")
-                + "已加载 " + numbers.format(rows.size()) + " 部");
-        if (rows.isEmpty()) {
+                + "已加载 " + numbers.format(hits.size()) + " 部");
+        if (hits.isEmpty()) {
             empty(submitted);
-        } else if (hasMore) {
-            String caption = "加载更多（已显示 " + rows.size() + (total > 0 ? " / 共 " + numbers.format(total) : "") + " 部）";
+        } else if (paging.hasMore) {
+            String caption = "加载更多（已显示 " + hits.size() + (total > 0 ? " / 共 " + numbers.format(total) : "") + " 部）";
             footer.addView(button(caption, false, this::more), line(dp(46), 12));
         } else {
-            TextView end = text("已显示全部结果", 11.5f, UiKit.TEXT_MUTED);
+            TextView end = text(paging.repeated ? "本页没有新作品" : "已显示全部结果", 11.5f, UiKit.TEXT_MUTED);
             end.setGravity(Gravity.CENTER);
             footer.addView(end, line(dp(36), 6));
         }
+        adapter.notifyDataSetChanged();
         scheduleCovers();
     }
 
@@ -932,21 +1019,51 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         rise(item, (panel.getChildCount() - 4) * 70L, 450);
     }
 
+    private final class ResultAdapter extends BaseAdapter {
+        @Override public int getCount() { return hits.size(); }
+        @Override public JmClient.SearchHit getItem(int position) { return hits.get(position); }
+        @Override public long getItemId(int position) { return Long.parseLong(getItem(position).id); }
+        @Override public boolean hasStableIds() { return true; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            ResultRow row = recycled == null ? new ResultRow() : (ResultRow) recycled.getTag();
+            row.bind(getItem(position));
+            return row.container;
+        }
+    }
+
+    private CharSequence highlight(String value) {
+        String term = submitted == null ? "" : submitted.keyword;
+        if (term.isEmpty() || term.length() > value.length()) return value;
+        SpannableString result = null;
+        for (int i = 0; i <= value.length() - term.length(); i++) {
+            if (!value.regionMatches(true, i, term, 0, term.length())) continue;
+            if (result == null) result = new SpannableString(value);
+            result.setSpan(new ForegroundColorSpan(UiKit.ACCENT_END), i, i + term.length(),
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            i += term.length() - 1;
+        }
+        return result == null ? value : result;
+    }
+
     private final class ResultRow {
+        final LinearLayout container = column();
         final LinearLayout card = row(), open = row();
         final ImageView cover = new ImageView(activity);
         final CheckBox check = new CheckBox(activity);
-        final TextView author;
+        final TextView title, author, number, category, subCategory, date;
+        final ImageView quick;
+        JmClient.SearchHit hit;
         Future<?> request;
         int coverVersion;
-        boolean failed;
+        boolean failed, binding;
 
-        ResultRow(JmClient.SearchHit hit) {
+        ResultRow() {
+            container.setTag(this);
+            container.addView(card, line(WRAP, 8));
             card.setPadding(dp(10), dp(10), dp(8), dp(10));
-            selection(false);
             card.addView(open, weight(WRAP, 1, 0));
             open.setBackground(UiKit.iconRipple(activity, 12));
-            open.setContentDescription(hit.title + "，JM " + hit.id + "，" + hit.author + "，查看详情");
             click(open, () -> details(hit));
 
             FrameLayout frame = new FrameLayout(activity);
@@ -960,24 +1077,26 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             LinearLayout metadata = column();
             metadata.setPadding(0, 0, dp(5), 0);
             open.addView(metadata, weight(WRAP, 1, 10));
-            TextView title = bold(hit.title, 14.5f, UiKit.TEXT_PRIMARY);
+            title = bold("", 14.5f, UiKit.TEXT_PRIMARY);
             title.setLineSpacing(dp(2), 1f);
             title.setMaxLines(2);
             title.setEllipsize(TextUtils.TruncateAt.END);
             metadata.addView(title);
             UiKit.FlowLayout labels = new UiKit.FlowLayout(activity, 4, 3);
-            labels.addView(micro("JM " + hit.id, UiKit.ACCENT_SOFT, UiKit.ACCENT_BORDER, UiKit.ACCENT));
-            if (!hit.categoryTitle.isEmpty())
-                labels.addView(micro(hit.categoryTitle, UiKit.SURFACE_2, UiKit.BORDER, UiKit.TEXT_SECONDARY));
-            if (!hit.subCategoryTitle.isEmpty())
-                labels.addView(micro(hit.subCategoryTitle, UiKit.INSET, UiKit.BORDER, UiKit.TEXT_SECONDARY));
+            number = micro("", UiKit.ACCENT_SOFT, UiKit.ACCENT_BORDER, UiKit.ACCENT);
+            category = micro("", UiKit.SURFACE_2, UiKit.BORDER, UiKit.TEXT_SECONDARY);
+            subCategory = micro("", UiKit.INSET, UiKit.BORDER, UiKit.TEXT_SECONDARY);
+            labels.addView(number);
+            labels.addView(category);
+            labels.addView(subCategory);
             metadata.addView(labels, line(WRAP, 6));
             LinearLayout byline = row();
-            author = text("作者 · " + (hit.author.isEmpty() ? "未知" : hit.author), 11.5f, UiKit.TEXT_SECONDARY);
+            author = text("", 11.5f, UiKit.TEXT_SECONDARY);
             author.setSingleLine();
             author.setEllipsize(TextUtils.TruncateAt.END);
             byline.addView(author, weight(WRAP, 1, 0));
-            if (!hit.displayDate.isEmpty()) byline.addView(text("  " + hit.displayDate, 11.5f, UiKit.TEXT_MUTED));
+            date = text("", 11.5f, UiKit.TEXT_MUTED);
+            byline.addView(date);
             metadata.addView(byline, line(WRAP, 6));
 
             LinearLayout actions = column();
@@ -986,24 +1105,62 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             check.setButtonTintList(null);
             check.setPadding(0, 0, 0, 0);
             check.setBackground(UiKit.iconRipple(activity, 999));
-            check.setContentDescription("选择下载 " + hit.title);
             press(check, .88f);
             check.setOnCheckedChangeListener((button, checked) -> {
-                if (!active()) return;
+                if (binding || !active()) return;
                 if (checked) selectedIds.add(hit.id);
                 else selectedIds.remove(hit.id);
                 selection(checked);
-                if (!bulkChange) {
-                    bounce(check, .82f, 2.6f);
-                    updateDock();
-                }
+                bounce(check, .82f, 2.6f);
+                updateDock();
             });
             actions.addView(check, new LayoutParams(dp(48), dp(48)));
-            ImageView quick = iconButton(UiKit.IC_DOWNLOAD, "立即下载 " + hit.title, () -> {
+            quick = iconButton(UiKit.IC_DOWNLOAD, "", () -> {
                 if (onAction.onStartDownload(Collections.singletonList(hit.id))) dismiss();
             });
             actions.addView(quick, new LayoutParams(dp(44), dp(44)));
             card.addView(actions, new LayoutParams(dp(48), WRAP));
+        }
+
+        void bind(JmClient.SearchHit next) {
+            if (hit != next) {
+                releaseCover();
+                failed = false;
+                hit = next;
+                check.animate().cancel();
+                check.setScaleX(1);
+                check.setScaleY(1);
+                title.setText(highlight(hit.title));
+                number.setText("JM " + hit.id);
+                category.setText(hit.categoryTitle);
+                category.setVisibility(hit.categoryTitle.isEmpty() ? View.GONE : View.VISIBLE);
+                subCategory.setText(hit.subCategoryTitle);
+                subCategory.setVisibility(hit.subCategoryTitle.isEmpty() ? View.GONE : View.VISIBLE);
+                date.setText(hit.displayDate.isEmpty() ? "" : "  " + hit.displayDate);
+                open.setContentDescription(hit.title + "，JM " + hit.id + "，" + hit.author + "，查看详情");
+                check.setContentDescription("选择下载 " + hit.title);
+                quick.setContentDescription("立即下载 " + hit.title);
+                Bitmap cached = covers.get(hit.id);
+                if (cached != null) display(cached, false);
+                // Do not animate another album's selection into this card.
+                UiKit.finishSelectionAnimation(card);
+                card.setBackground(null);
+            }
+            syncSelection();
+            syncAuthor();
+        }
+
+        void syncSelection() {
+            binding = true;
+            check.setChecked(selectedIds.contains(hit.id));
+            binding = false;
+            selection(check.isChecked());
+        }
+
+        void syncAuthor() {
+            boolean busy = hit.id.equals(detailId);
+            open.setEnabled(!busy);
+            author.setText(busy ? "正在读取详情…" : highlight("作者 · " + (hit.author.isEmpty() ? "未知" : hit.author)));
         }
 
         void selection(boolean checked) {
@@ -1042,40 +1199,42 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
     }
 
     private void scheduleCovers() {
-        if (closed || rows.isEmpty()) return;
+        if (closed || hits.isEmpty()) return;
         ui.removeCallbacks(updateCovers);
         ui.post(updateCovers);
     }
 
-    // ImageViews outside the prefetch band must not pin every bitmap across pages.
-    private void refreshCovers() {
-        if (!active() || scroll.getHeight() <= 0) return;
-        int top = scroll.getScrollY() - results.getTop() - dp(150);
-        int bottom = top + scroll.getHeight() + dp(300);
-        for (Map.Entry<String, ResultRow> entry : rows.entrySet()) {
-            ResultRow row = entry.getValue();
-            if (row.card.getHeight() == 0 || row.card.getBottom() < top || row.card.getTop() > bottom) {
-                row.releaseCover();
-                continue;
-            }
-            if (row.request != null || row.failed || row.cover.getDrawable() != null) continue;
-            String id = entry.getKey();
-            Bitmap cached = covers.get(id);
-            if (cached != null) {
-                row.display(cached, false);
-                continue;
-            }
-            int limit = Math.min(280, dp(120));
-            JmClient images = client.forCoverRequests(coverIo::isShutdown);
-            int version = row.coverVersion;
-            row.request = run(coverIo, searchGeneration, () -> JmClient.loadCoverBitmap(images, id, limit),
-                    (dialog, bitmap) -> dialog.coverReady(id, version, bitmap));
+    private void visibleRows(Consumer<ResultRow> action) {
+        if (scroll == null) return;
+        for (int i = 0; i < scroll.getChildCount(); i++) {
+            Object tag = scroll.getChildAt(i).getTag();
+            if (tag instanceof ResultRow) action.accept((ResultRow) tag);
         }
     }
 
-    private void coverReady(String id, int version, Bitmap bitmap) {
-        ResultRow row = rows.get(id);
-        if (row == null || row.coverVersion != version || row.request == null) return;
+    private void refreshCovers() {
+        if (!active() || hits.isEmpty() || scroll.getHeight() <= 0) return;
+        visibleRows(row -> {
+            if (row.request != null || row.failed || row.cover.getDrawable() != null) return;
+            String id = row.hit.id;
+            if (!loadedIds.contains(id)) return;
+            Bitmap cached = covers.get(id);
+            if (cached != null) {
+                row.display(cached, false);
+                return;
+            }
+            int limit = Math.min(280, dp(120));
+            ExecutorService pool = coverIo;
+            JmClient images = client.forCoverRequests(() -> pool.isShutdown() || timedOut());
+            int version = row.coverVersion;
+            WeakReference<ResultRow> target = new WeakReference<>(row);
+            row.request = run(coverIo, searchGeneration, () -> JmClient.loadCoverBitmap(images, id, limit),
+                    (dialog, bitmap) -> dialog.coverReady(target.get(), id, version, bitmap));
+        });
+    }
+
+    private void coverReady(ResultRow row, String id, int version, Bitmap bitmap) {
+        if (row == null || row.coverVersion != version || row.request == null || !id.equals(row.hit.id)) return;
         row.request = null;
         if (bitmap == null) row.failed = true;
         else {
@@ -1096,9 +1255,8 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
             openDetails(cached);
             return;
         }
-        ResultRow row = rows.get(hit.id);
-        row.open.setEnabled(false);
-        row.author.setText("正在读取详情…");
+        detailId = hit.id;
+        visibleRows(ResultRow::syncAuthor);
         JmClient session = client;
         detailTask = run(detailIo, searchGeneration, () -> AlbumInfo.from(hit.id, session.album(hit.id)),
                 (dialog, info) -> dialog.detailsReady(hit, info));
@@ -1106,9 +1264,8 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
 
     private void detailsReady(JmClient.SearchHit hit, AlbumInfo info) {
         detailTask = null;
-        ResultRow row = rows.get(hit.id);
-        row.open.setEnabled(true);
-        row.author.setText("作者 · " + (hit.author.isEmpty() ? "未知" : hit.author));
+        detailId = null;
+        visibleRows(ResultRow::syncAuthor);
         if (info != null) albums.put(hit.id, info);
         openDetails(info == null ? hit.toFallbackAlbumInfo() : info);
     }
@@ -1153,9 +1310,9 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
     }
 
     private void selectAll(boolean checked) {
-        bulkChange = true;
-        for (ResultRow row : rows.values()) row.check.setChecked(checked);
-        bulkChange = false;
+        selectedIds.clear();
+        if (checked) selectedIds.addAll(loadedIds);
+        visibleRows(ResultRow::syncSelection);
         updateDock();
     }
 
@@ -1187,9 +1344,7 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         dock.setTranslationY(dp(24) * (1 - progress));
         dock.setAlpha(progress);
         // Include both 44dp hit rows and the actual bottom margin in the inset.
-        int inset = dp(96);
-        int extra = Math.max(dp(12), dock.getHeight() + dp(9) - inset);
-        body.setPadding(0, 0, 0, Math.round(extra * progress));
+        int inset = Math.max(dp(108), dock.getHeight() + dp(9));
         scroll.setPadding(0, 0, 0, dp(18) + Math.round((inset - dp(18)) * progress));
         if (progress == 0 && !dockVisible) dock.setVisibility(View.GONE);
     }
@@ -1229,8 +1384,10 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         if (searchTask != null) searchTask.cancel(true);
         if (detailTask != null) detailTask.cancel(true);
         searchTask = detailTask = null;
+        detailId = null;
+        ui.removeCallbacks(startFirstPage);
         ui.removeCallbacks(updateCovers);
-        for (ResultRow row : rows.values()) row.releaseCover();
+        visibleRows(ResultRow::releaseCover);
     }
 
     private void clear(LinearLayout parent) {
@@ -1284,7 +1441,11 @@ final class SearchDialog extends UiKit.AnimatedBottomSheet {
         synchronized (ui) { ui.removeCallbacksAndMessages(null); }
         covers.evictAll();
         albums.evictAll();
-        rows.clear();
+        firstPages.evictAll();
+        // ListView still owns the adapter while the dismissal animation is running.
+        if (scroll != null) scroll.setAdapter(null);
+        hits.clear();
+        loadedIds.clear();
     }
 
     @Override public void show() {
